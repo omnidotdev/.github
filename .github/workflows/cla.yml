@@ -7,8 +7,16 @@ on:
     types: [opened, closed, synchronize]
   workflow_call:
     secrets:
+      # Omni CLA GitHub App (contents:write on this repo only), org secrets
+      # published by infra. A short-lived token is minted from them per run
+      CLA_APP_CLIENT_ID:
+        required: false
+      CLA_APP_PRIVATE_KEY:
+        required: false
+      # Deprecated and unused: still declared so callers that pass it keep
+      # validating until they all pass the App secrets instead
       GH_PAT:
-        required: true
+        required: false
 
 permissions:
   actions: read
@@ -24,21 +32,39 @@ jobs:
       || github.event_name == 'workflow_call'
       || (github.event_name == 'issue_comment' && github.event.issue.pull_request)
     steps:
-      - name: CLA Assistant
-        id: cla-check
+      # Signatures live in omnidotdev/.github, which the caller's default
+      # token cannot write. A mint failure (e.g. a caller that does not pass the
+      # App secrets) must not fail the job for org members and bots, who pass
+      # below without signing; external contributors still get a failing status
+      - name: Mint a CLA signatures token
+        id: cla-token
+        continue-on-error: true
         if: >
           github.event_name == 'pull_request_target'
           || github.event_name == 'workflow_call'
           || github.event.comment.body == 'I have read the CLA Document and I hereby sign the CLA'
           || github.event.comment.body == 'recheck'
+        uses: actions/create-github-app-token@64ab729a6294000f5aa4a4bc0b73d1f32bc45510 # v3.3.0
+        with:
+          client-id: ${{ secrets.CLA_APP_CLIENT_ID }}
+          private-key: ${{ secrets.CLA_APP_PRIVATE_KEY }}
+          owner: omnidotdev
+          repositories: .github
+          permission-contents: write
+
+      - name: CLA Assistant
+        id: cla-check
+        if: steps.cla-token.outputs.token != ''
         uses: contributor-assistant/github-action@v2.6.1
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-          PERSONAL_ACCESS_TOKEN: ${{ secrets.GH_PAT }}
+          PERSONAL_ACCESS_TOKEN: ${{ steps.cla-token.outputs.token }}
         with:
           path-to-signatures: "signatures/cla.json"
           path-to-document: "https://github.com/omnidotdev/.github/blob/master/CLA.md"
-          branch: "master"
+          # A dedicated branch (managed in infra), since the CLA App cannot
+          # push to the protected master
+          branch: "cla-signatures"
           remote-organization-name: "omnidotdev"
           remote-repository-name: ".github"
           allowlist: "bot*,dependabot[bot],renovate[bot],github-actions[bot]"
@@ -67,9 +93,9 @@ jobs:
         run: |
           # Org members/owners contribute as employees (work-for-hire, so the
           # company already holds the rights) and bots cannot sign, so both pass
-          # without the signature flow. That also means this status no longer
-          # depends on the cross-repo GH_PAT the signature store needs, so it
-          # stops breaking when that token is absent. Only genuine external
+          # without the signature flow. That also means this status does not
+          # depend on the CLA App token the signature store needs, so it keeps
+          # working when that token cannot be minted. Only genuine external
           # contributors still fall through to the real CLA check
           ASSOC="${{ github.event.pull_request.author_association }}"
           UTYPE="${{ github.event.pull_request.user.type }}"

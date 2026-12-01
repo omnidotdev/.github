@@ -26,7 +26,9 @@ permissions:
 
 jobs:
   cla:
-    runs-on: ubuntu-latest
+    # Private repos run on Omni's self-hosted runners (Actions minutes on
+    # private repos are billed); public repos keep free GitHub-hosted ones
+    runs-on: ${{ github.event.repository && !github.event.repository.private && 'ubuntu-latest' || 'omni-private' }}
     if: >
       github.event_name == 'pull_request_target'
       || github.event_name == 'workflow_call'

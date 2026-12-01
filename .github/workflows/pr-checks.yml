@@ -14,7 +14,9 @@ on:
 
 jobs:
   pr-title:
-    runs-on: ubuntu-latest
+    # Private repos run on Omni's self-hosted runners (Actions minutes on
+    # private repos are billed); public repos keep free GitHub-hosted ones
+    runs-on: ${{ github.event.repository && !github.event.repository.private && 'ubuntu-latest' || 'omni-private' }}
     permissions:
       pull-requests: read
     steps:

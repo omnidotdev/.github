@@ -111,7 +111,13 @@ jobs:
             DESC="CLA signature required."
           fi
 
-          gh api "repos/${{ github.repository }}/statuses/${{ github.event.pull_request.head.sha }}" \
-            -f state="$STATE" \
-            -f context="cla / cla" \
-            -f description="$DESC"
+          # curl and jq, not the gh CLI: the self-hosted runners private repos
+          # use ship without gh
+          jq -n --arg state "$STATE" --arg description "$DESC" \
+            '{state: $state, context: "cla / cla", description: $description}' \
+            | curl -fsS -X POST \
+              -H "Authorization: Bearer $GH_TOKEN" \
+              -H "Accept: application/vnd.github+json" \
+              --data @- \
+              "$GITHUB_API_URL/repos/${{ github.repository }}/statuses/${{ github.event.pull_request.head.sha }}" \
+              > /dev/null

@@ -98,14 +98,17 @@ jobs:
           # without the signature flow. That also means this status does not
           # depend on the CLA App token the signature store needs, so it keeps
           # working when that token cannot be minted. Only genuine external
-          # contributors still fall through to the real CLA check
+          # contributors still fall through to the real CLA check. A private
+          # repo only takes PRs from people given access to it, and GitHub
+          # reports even org owners there as CONTRIBUTOR, so it passes too
           ASSOC="${{ github.event.pull_request.author_association }}"
           UTYPE="${{ github.event.pull_request.user.type }}"
+          PRIVATE="${{ github.event.repository.private }}"
           if [ "${{ steps.cla-check.outcome }}" = "success" ] \
             || [ "$ASSOC" = "OWNER" ] || [ "$ASSOC" = "MEMBER" ] \
-            || [ "$UTYPE" = "Bot" ]; then
+            || [ "$UTYPE" = "Bot" ] || [ "$PRIVATE" = "true" ]; then
             STATE="success"
-            DESC="CLA satisfied (org member, bot, or signed)."
+            DESC="CLA satisfied (org member, bot, private repo, or signed)."
           else
             STATE="failure"
             DESC="CLA signature required."

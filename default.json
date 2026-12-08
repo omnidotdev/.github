@@ -73,6 +73,16 @@
       "automerge": true,
       "automergeType": "pr",
       "platformAutomerge": true
+    },
+    {
+      "description": "Keep the Bun toolchain in lockstep. `packageManager` (what CI and local dev run), the `oven/bun` image (what production runs), and `@types/bun` move in one PR, so CI never tests on a different Bun than production. Minor and patch auto-merge when CI passes; majors stay in the reviewed major group.",
+      "matchDepNames": ["bun", "oven/bun", "@types/bun"],
+      "matchUpdateTypes": ["minor", "patch"],
+      "groupName": "bun",
+      "groupSlug": "bun",
+      "automerge": true,
+      "automergeType": "pr",
+      "platformAutomerge": true
     }
   ],
   "lockFileMaintenance": {

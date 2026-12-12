@@ -29,10 +29,20 @@ jobs:
     # Private repos run on Omni's self-hosted runners (Actions minutes on
     # private repos are billed); public repos keep free GitHub-hosted ones
     runs-on: ${{ github.event.repository && !github.event.repository.private && 'ubuntu-latest' || 'omni-private' }}
+    # Only events that can change the CLA outcome take a runner: PR opens and
+    # pushes, closes on public repos (to lock the merged PR), and the sign and
+    # recheck comments. Every other PR comment (bots post several per PR) and a
+    # close on a private repo (which passes without signing) did nothing but
+    # hold a runner
     if: >
-      github.event_name == 'pull_request_target'
+      (github.event_name == 'pull_request_target' && (github.event.action != 'closed' || !github.event.repository.private))
       || github.event_name == 'workflow_call'
-      || (github.event_name == 'issue_comment' && github.event.issue.pull_request)
+      || (github.event_name == 'issue_comment' && github.event.issue.pull_request && (github.event.comment.body == 'I have read the CLA Document and I hereby sign the CLA' || github.event.comment.body == 'recheck'))
+    # A newer push to the same PR supersedes a queued or running check. Comment
+    # runs get a group of their own, so a signature is never dropped
+    concurrency:
+      group: cla-${{ github.repository }}-${{ github.event_name == 'pull_request_target' && github.event.pull_request.number || github.run_id }}
+      cancel-in-progress: true
     steps:
       # Signatures live in omnidotdev/.github, which the caller's default
       # token cannot write. A mint failure (e.g. a caller that does not pass the

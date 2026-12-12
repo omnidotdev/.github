@@ -1,15 +1,17 @@
 {
   "$schema": "https://docs.renovatebot.com/renovate-schema.json",
-  "description": "Omni org-wide Renovate defaults. Repos extend via `github>omnidotdev/.github`. Override per-repo only when necessary.",
+  "description": "Omni org-wide Renovate defaults. Repos extend via `github>omnidotdev/.github`. Override per-repo only when necessary. Updates run only in an off-hours window (2-9am Denver on weekends, lockfile maintenance on Monday) and open PRs are not updated outside it, so dependency CI stays off the shared private runners while people are working. Security updates still open at any time.",
   "extends": [
     "config:recommended",
+    ":semanticCommits",
     "helpers:pinGitHubActionDigests",
     "docker:pinDigests"
   ],
   "timezone": "America/Denver",
   "schedule": [
-    "every weekend"
+    "* 2-8 * * 0,6"
   ],
+  "updateNotScheduled": false,
   "prConcurrentLimit": 5,
   "prHourlyLimit": 2,
   "branchConcurrentLimit": 10,
@@ -87,7 +89,7 @@
   ],
   "lockFileMaintenance": {
     "enabled": true,
-    "schedule": ["before 5am on monday"],
+    "schedule": ["* 2-8 * * 1"],
     "automerge": true,
     "automergeType": "pr",
     "platformAutomerge": true

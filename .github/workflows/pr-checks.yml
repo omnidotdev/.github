@@ -17,6 +17,15 @@ jobs:
     # Private repos run on Omni's self-hosted runners (Actions minutes on
     # private repos are billed); public repos keep free GitHub-hosted ones
     runs-on: ${{ github.event.repository && !github.event.repository.private && 'ubuntu-latest' || 'omni-private' }}
+    # Renovate writes its titles from the org preset (`:semanticCommits`), so
+    # they are always ECC. Skipping them keeps dependency churn from holding a
+    # runner for a check that cannot fail
+    if: github.event.pull_request.user.login != 'renovate[bot]'
+    # A newer push, title edit, or reopen of the same PR supersedes a queued or
+    # running check
+    concurrency:
+      group: pr-title-${{ github.repository }}-${{ github.event.pull_request.number || github.run_id }}
+      cancel-in-progress: true
     permissions:
       pull-requests: read
     steps:

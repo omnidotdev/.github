@@ -150,10 +150,10 @@ jobs:
     runs-on: ${{ inputs.runs-on || (github.event.repository && !github.event.repository.private && 'ubuntu-latest' || 'omni-private') }}
     timeout-minutes: ${{ inputs.timeout-minutes }}
     outputs:
-      published: ${{ steps.changesets.outputs.published }}
-      published-packages: ${{ steps.changesets.outputs.published-packages }}
-      has-changesets: ${{ steps.changesets.outputs.has-changesets }}
-      pr-number: ${{ steps.changesets.outputs.pr-number }}
+      published: ${{ steps.changesets.outputs.published || steps.changesets-cli-v2.outputs.published }}
+      published-packages: ${{ steps.changesets.outputs.published-packages || steps.changesets-cli-v2.outputs.publishedPackages }}
+      has-changesets: ${{ steps.changesets.outputs.has-changesets || steps.changesets-cli-v2.outputs.hasChangesets }}
+      pr-number: ${{ steps.changesets.outputs.pr-number || steps.changesets-cli-v2.outputs.pullRequestNumber }}
       version: ${{ steps.version.outputs.version }}
       version-commit: ${{ steps.version-commit.outputs.version-commit || 'false' }}
     env:
@@ -220,8 +220,19 @@ jobs:
         if: inputs.setup-command != ''
         run: ${{ inputs.setup-command }}
 
+      # changesets/action v2 needs Changesets CLI v3. A repo still on CLI v2
+      # runs v1 of the action instead (below), which also commits through the
+      # GitHub API, so no local commit hook runs either way
+      - name: Detect the Changesets CLI major version
+        id: changesets-cli
+        shell: bash
+        run: |
+          major=$(jq -r '.version // empty' node_modules/@changesets/cli/package.json 2>/dev/null | cut -d. -f1)
+          echo "major=${major:-3}" >> "$GITHUB_OUTPUT"
+
       - name: Create release PR or publish release
         id: changesets
+        if: steps.changesets-cli.outputs.major != '2'
         uses: changesets/action@ae32849d5ba541f9ae29e40e22a623bc13562f51 # v2.1.2
         with:
           github-token: ${{ steps.release-token.outputs.token || github.token }}
@@ -234,6 +245,24 @@ jobs:
           # setup-node's .npmrc reads NODE_AUTH_TOKEN; without npm-token keep
           # whatever setup-node set, so trusted publishing is unaffected
           NODE_AUTH_TOKEN: ${{ inputs.npm-token && secrets.NPM_TOKEN || env.NODE_AUTH_TOKEN }}
+          NPM_CONFIG_PROVENANCE: ${{ inputs.npm-provenance }}
+
+      - name: Create release PR or publish release (Changesets CLI v2)
+        id: changesets-cli-v2
+        if: steps.changesets-cli.outputs.major == '2'
+        uses: changesets/action@a45c4d594aa4e2c509dc14a9f2b3b67ba3780d0d # v1.9.0
+        with:
+          github-token: ${{ steps.release-token.outputs.token || github.token }}
+          version: ${{ inputs.version-script }}
+          publish: ${{ inputs.publish-script }}
+          title: ${{ inputs.pr-title }}
+          commit: ${{ inputs.commit-message }}
+          commitMode: github-api
+        env:
+          GITHUB_TOKEN: ${{ steps.release-token.outputs.token || github.token }}
+          NODE_AUTH_TOKEN: ${{ inputs.npm-token && secrets.NPM_TOKEN || env.NODE_AUTH_TOKEN }}
+          # v1 writes ~/.npmrc from NPM_TOKEN when no registry auth is set up
+          NPM_TOKEN: ${{ inputs.npm-token && secrets.NPM_TOKEN || '' }}
           NPM_CONFIG_PROVENANCE: ${{ inputs.npm-provenance }}
 
       # Read from the pushed commit, since versioning rewrites the working tree

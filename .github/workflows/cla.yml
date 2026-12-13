@@ -79,7 +79,7 @@ jobs:
           branch: "cla-signatures"
           remote-organization-name: "omnidotdev"
           remote-repository-name: ".github"
-          allowlist: "bot*,dependabot[bot],renovate[bot],github-actions[bot]"
+          allowlist: "bot*,dependabot[bot],renovate[bot],github-actions[bot],omni-release[bot]"
           custom-notsigned-prcomment: |
             Thank you for your contribution! Before we can accept it, please sign our [Contributor License Agreement](https://github.com/omnidotdev/.github/blob/master/CLA.md).
 

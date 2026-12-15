@@ -1,26 +1,40 @@
 # Reusable PR quality gate for omnidotdev repos.
 #
-# Enforces that the PR title is Extended Conventional Commits (ECC). Repos are
-# squash-only (allowMergeCommit/allowRebaseMerge both false), so the PR title
-# becomes the permanent commit subject on master, which is why the title is
-# gated here rather than per-commit. Changesets are advisory (the changeset
-# bot comments on every PR), not gated here.
+# pr-title enforces that the PR title is Extended Conventional Commits (ECC).
+# Repos are squash-only (allowMergeCommit/allowRebaseMerge both false), so the
+# PR title becomes the permanent commit subject on master, which is why the
+# title is gated here rather than per-commit. Changesets are advisory (the
+# changeset bot comments on every PR), not gated here.
 #
-# Status check context (from the caller's `checks` job): checks / pr-title
+# dependency-audit checks every tracked lockfile against known advisories
+# (`bun audit` for bun.lock/bun.lockb, `cargo audit` for Cargo.lock) and lists
+# the findings in the job summary. It is advisory: it passes whatever it finds
+# unless the caller sets `audit-fail-level`, and it is not a required check.
+# It also runs on push, schedule, and workflow_dispatch events, so a caller can
+# audit its default branch on a schedule.
+#
+# Status check contexts (from the caller's `checks` job): checks / pr-title
+# (required by branch protection), checks / dependency-audit (not required)
 name: PR Checks ✅
 
 on:
   workflow_call:
+    inputs:
+      audit-fail-level:
+        description: Lowest advisory severity (low, moderate, high, critical) that fails dependency-audit. none only reports. Advisories without a CVSS 3 score never fail it
+        type: string
+        default: none
 
 jobs:
   pr-title:
     # Private repos run on Omni's self-hosted runners (Actions minutes on
     # private repos are billed); public repos keep free GitHub-hosted ones
     runs-on: ${{ github.event.repository && !github.event.repository.private && 'ubuntu-latest' || 'omni-private' }}
-    # Renovate writes its titles from the org preset (`:semanticCommits`), so
-    # they are always ECC. Skipping them keeps dependency churn from holding a
-    # runner for a check that cannot fail
-    if: github.event.pull_request.user.login != 'renovate[bot]'
+    # Only pull request events have a title to check. Renovate writes its
+    # titles from the org preset (`:semanticCommits`), so they are always ECC.
+    # Skipping them keeps dependency churn from holding a runner for a check
+    # that cannot fail
+    if: github.event.pull_request && github.event.pull_request.user.login != 'renovate[bot]'
     # A newer push, title edit, or reopen of the same PR supersedes a queued or
     # running check
     concurrency:
@@ -57,3 +71,361 @@ jobs:
           subjectPattern: ^(?![A-Z]).+$
           subjectPatternError: >-
             The subject "{subject}" must start lowercase (Extended Conventional Commits).
+
+  dependency-audit:
+    # Same runner split as pr-title. The job stays light for the shared build
+    # node: a blob-less sparse checkout of lockfiles only, and audits that
+    # resolve advisories over the network without installing dependencies
+    # (under 100 MB of memory and well under a minute)
+    runs-on: ${{ github.event.repository && !github.event.repository.private && 'ubuntu-latest' || 'omni-private' }}
+    # Renovate PRs only move dependencies forward and run in a weekend window
+    # that keeps them off the shared runners. A title or body edit changes no
+    # dependency, so only a base-branch change re-runs the audit
+    if: >
+      github.event.pull_request.user.login != 'renovate[bot]'
+      && (github.event.action != 'edited' || github.event.changes.base)
+    # A newer push to the same PR (or ref) supersedes a queued or running audit
+    concurrency:
+      group: dependency-audit-${{ github.repository }}-${{ github.event.pull_request.number || github.ref }}
+      cancel-in-progress: true
+    timeout-minutes: 10
+    permissions:
+      contents: read
+    steps:
+      # Lockfiles, the package.json bun audit reads beside each, and
+      # cargo-audit's per-project ignore config are all the audit needs
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          sparse-checkout-cone-mode: false
+          sparse-checkout: |
+            bun.lock
+            bun.lockb
+            package.json
+            Cargo.lock
+            .cargo/audit.toml
+
+      - name: Find lockfiles
+        id: lockfiles
+        shell: bash
+        run: |
+          out="$RUNNER_TEMP/dependency-audit"
+          mkdir -p "$out"
+          # Tracked lockfiles at any depth (a Tauri app's src-tauri/Cargo.lock,
+          # a scripts/bun.lock). A metarepo's service repos are not tracked by
+          # it, so each is audited in its own repo instead
+          git ls-files -- ':(glob)**/bun.lock' ':(glob)**/bun.lockb' ':(glob)**/Cargo.lock' > "$out/lockfiles.txt"
+          bun=false
+          cargo=false
+          grep -qE '(^|/)bun\.lockb?$' "$out/lockfiles.txt" && bun=true
+          grep -qE '(^|/)Cargo\.lock$' "$out/lockfiles.txt" && cargo=true
+          # The self-hosted runner image ships Bun, so only GitHub-hosted
+          # runners install it
+          install_bun=false
+          install_cargo_audit=false
+          [[ $bun == true ]] && ! command -v bun >/dev/null && install_bun=true
+          [[ $cargo == true ]] && ! command -v cargo-audit >/dev/null && install_cargo_audit=true
+          {
+            echo "cargo=$cargo"
+            echo "install-bun=$install_bun"
+            echo "install-cargo-audit=$install_cargo_audit"
+            echo "date=$(date -u +%Y-%m-%d)"
+          } >> "$GITHUB_OUTPUT"
+          echo "Lockfiles to audit:"
+          cat "$out/lockfiles.txt"
+
+      - if: steps.lockfiles.outputs.install-bun == 'true'
+        uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2.2.0
+        with:
+          bun-version: latest
+
+      # Prebuilt binary from the rustsec release, never a source build
+      - if: steps.lockfiles.outputs.install-cargo-audit == 'true'
+        uses: taiki-e/install-action@796b71f44efba433c90f3fb578eeb2fc2e0c364c # v2.91.2
+        with:
+          tool: cargo-audit
+
+      # The RustSec advisory database is a git repo (about 60 MB) that takes
+      # several seconds to clone. A daily key keeps it fresh, and cargo audit
+      # fetches only the newer advisories into a restored copy
+      - if: steps.lockfiles.outputs.cargo == 'true'
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ${{ runner.temp }}/rustsec-advisory-db
+          key: rustsec-advisory-db-${{ steps.lockfiles.outputs.date }}
+          restore-keys: rustsec-advisory-db-
+
+      - name: Audit dependencies
+        shell: node {0}
+        env:
+          AUDIT_FAIL_LEVEL: ${{ inputs.audit-fail-level }}
+        run: |
+          const { spawnSync } = require("node:child_process");
+          const fs = require("node:fs");
+          const path = require("node:path");
+
+          const OUT = path.join(process.env.RUNNER_TEMP, "dependency-audit");
+          const ADVISORY_DB = path.join(process.env.RUNNER_TEMP, "rustsec-advisory-db");
+          const MAX_LOCKFILES = 20;
+          const MAX_ROWS = 100;
+          const SEVERITIES = ["critical", "high", "moderate", "low", "unrated"];
+          const RANK = { critical: 4, high: 3, moderate: 2, low: 1, unrated: 0 };
+
+          const failLevel = (process.env.AUDIT_FAIL_LEVEL || "none").trim().toLowerCase();
+
+          const run = (command, args, cwd) =>
+            spawnSync(command, args, { cwd, encoding: "utf8", maxBuffer: 64 * 1024 * 1024 });
+
+          const parseJson = (text) => {
+            try {
+              return JSON.parse(text);
+            } catch {
+              return null;
+            }
+          };
+
+          const lastLine = (text) =>
+            (text || "").trim().split("\n").filter(Boolean).pop() || "the audit produced no output";
+
+          const cell = (value) => String(value ?? "").replace(/\|/g, "\\|").replace(/\s+/g, " ").trim();
+
+          // Escape a workflow command message (annotation)
+          const command = (value) => String(value).replace(/%/g, "%25").replace(/\r/g, "%0D").replace(/\n/g, "%0A");
+
+          // CVSS 3.x base score, per the FIRST specification. RustSec gives only
+          // a vector (or none), so the severity is derived from it
+          const CVSS3 = {
+            AV: { N: 0.85, A: 0.62, L: 0.55, P: 0.2 },
+            AC: { L: 0.77, H: 0.44 },
+            UI: { N: 0.85, R: 0.62 },
+            CIA: { H: 0.56, L: 0.22, N: 0 },
+          };
+
+          const roundUp = (value) => {
+            const scaled = Math.round(value * 100000);
+            return scaled % 10000 === 0 ? scaled / 100000 : (Math.floor(scaled / 10000) + 1) / 10;
+          };
+
+          const cvss3Score = (vector) => {
+            if (typeof vector !== "string" || !/^CVSS:3\.[01]\//.test(vector)) return null;
+            const metric = Object.fromEntries(vector.split("/").slice(1).map((part) => part.split(":")));
+            const changed = metric.S === "C";
+            const weights = [
+              CVSS3.AV[metric.AV],
+              CVSS3.AC[metric.AC],
+              { N: 0.85, L: changed ? 0.68 : 0.62, H: changed ? 0.5 : 0.27 }[metric.PR],
+              CVSS3.UI[metric.UI],
+            ];
+            const impacts = [CVSS3.CIA[metric.C], CVSS3.CIA[metric.I], CVSS3.CIA[metric.A]];
+            if ([...weights, ...impacts].some((weight) => weight === undefined)) return null;
+            const iss = 1 - impacts.reduce((product, weight) => product * (1 - weight), 1);
+            const impact = changed ? 7.52 * (iss - 0.029) - 3.25 * (iss - 0.02) ** 15 : 6.42 * iss;
+            if (impact <= 0) return 0;
+            const exploitability = 8.22 * weights.reduce((product, weight) => product * weight, 1);
+            return roundUp(Math.min((changed ? 1.08 : 1) * (impact + exploitability), 10));
+          };
+
+          const severityOfScore = (score) => {
+            if (score === null) return "unrated";
+            if (score >= 9) return "critical";
+            if (score >= 7) return "high";
+            if (score >= 4) return "moderate";
+            return "low";
+          };
+
+          // The first fixed version from an npm vulnerable range, per `||` clause
+          // (`>=1.0.0 <3.2.1` is fixed in >=3.2.1, `<=12.0.0` in >12.0.0)
+          const fixedFromRange = (range) => {
+            const fixes = new Set();
+            for (const clause of String(range ?? "").split("||")) {
+              const tokens = clause.replace(/([<>]=?)\s+/g, "$1").split(/[\s,]+/).filter(Boolean);
+              const upper = tokens.find((token) => token.startsWith("<"));
+              if (upper?.startsWith("<=")) fixes.add(`>${upper.slice(2)}`);
+              else if (upper) fixes.add(`>=${upper.slice(1)}`);
+            }
+            return fixes.size ? [...fixes].join(" or ") : "none yet";
+          };
+
+          const auditBun = (lockfile) => {
+            const cwd = path.dirname(lockfile);
+            if (!fs.existsSync(path.join(cwd, "package.json"))) {
+              return { error: "no package.json beside the lockfile" };
+            }
+            const all = run("bun", ["audit", "--json"], cwd);
+            const report = parseJson(all.stdout);
+            if (!report || typeof report !== "object") return { error: lastLine(all.stderr || all.stdout) };
+            // A second pass without devDependencies marks what ships to production
+            const production = parseJson(run("bun", ["audit", "--json", "--prod"], cwd).stdout);
+            const productionIds = new Set(
+              production ? Object.values(production).flat().map((advisory) => advisory.id) : [],
+            );
+            const findings = Object.entries(report).flatMap(([name, advisories]) =>
+              advisories.map((advisory) => ({
+                severity: advisory.severity in RANK ? advisory.severity : "unrated",
+                name,
+                affected: advisory.vulnerable_versions,
+                fixed: fixedFromRange(advisory.vulnerable_versions),
+                scope: production ? (productionIds.has(advisory.id) ? "production" : "dev only") : "unknown",
+                id: advisory.url ? advisory.url.split("/").pop() : String(advisory.id),
+                url: advisory.url,
+                title: advisory.title,
+              })),
+            );
+            return { findings, warnings: [] };
+          };
+
+          let advisoryDbFetched = false;
+
+          const auditCargo = (lockfile) => {
+            const args = ["audit", "--json", "--db", ADVISORY_DB, "--file", path.basename(lockfile)];
+            // Fetch the advisory database once per run
+            if (advisoryDbFetched) args.push("--no-fetch");
+            const result = run("cargo-audit", args, path.dirname(lockfile));
+            const report = parseJson(result.stdout);
+            if (!report?.vulnerabilities) return { error: lastLine(result.stderr || result.stdout) };
+            advisoryDbFetched = true;
+            // One row per advisory and crate, listing every affected version
+            const rows = new Map();
+            for (const { advisory, package: crate, versions } of report.vulnerabilities.list ?? []) {
+              const key = `${advisory.id} ${crate.name}`;
+              if (!rows.has(key)) {
+                const score = cvss3Score(advisory.cvss);
+                rows.set(key, {
+                  severity: severityOfScore(score),
+                  name: crate.name,
+                  installed: [],
+                  fixed: versions?.patched?.length ? versions.patched.join(" or ") : "none yet",
+                  id: advisory.id,
+                  url: `https://rustsec.org/advisories/${advisory.id}`,
+                  title: advisory.title,
+                });
+              }
+              rows.get(key).installed.push(crate.version);
+            }
+            const findings = [...rows.values()].map((row) => ({ ...row, affected: row.installed.join(", ") }));
+            const warnings = Object.entries(report.warnings ?? {}).flatMap(([kind, list]) =>
+              (list ?? []).map((warning) => ({
+                kind,
+                name: warning.package?.name,
+                version: warning.package?.version,
+                id: warning.advisory?.id,
+                title: warning.advisory?.title,
+              })),
+            );
+            return { findings, warnings };
+          };
+
+          const lockfiles = fs
+            .readFileSync(path.join(OUT, "lockfiles.txt"), "utf8")
+            .split("\n")
+            .filter(Boolean);
+
+          const results = lockfiles.slice(0, MAX_LOCKFILES).map((lockfile) => {
+            const tool = path.basename(lockfile) === "Cargo.lock" ? "cargo audit" : "bun audit";
+            const result = tool === "cargo audit" ? auditCargo(lockfile) : auditBun(lockfile);
+            result.findings?.sort((a, b) => RANK[b.severity] - RANK[a.severity] || a.name.localeCompare(b.name));
+            return { lockfile, tool, ...result };
+          });
+
+          const countBy = (findings) =>
+            Object.fromEntries(SEVERITIES.map((severity) => [severity, findings.filter((f) => f.severity === severity).length]));
+
+          const summary = ["## Dependency audit", ""];
+
+          if (!lockfiles.length) {
+            summary.push("No `bun.lock`, `bun.lockb`, or `Cargo.lock` is tracked in this repo, so there is nothing to audit.");
+          } else {
+            summary.push(
+              failLevel in RANK && failLevel !== "unrated"
+                ? `This check fails on ${failLevel} or more severe advisories and reports the rest.`
+                : "Advisory only: this check reports known vulnerabilities and never fails on them.",
+              "",
+              "| Lockfile | Tool | Critical | High | Moderate | Low | Unrated | Notes |",
+              "| --- | --- | --- | --- | --- | --- | --- | --- |",
+            );
+            for (const result of results) {
+              if (result.error) {
+                summary.push(`| \`${cell(result.lockfile)}\` | ${result.tool} | | | | | | Audit failed: ${cell(result.error)} |`);
+                continue;
+              }
+              const counts = countBy(result.findings);
+              const notes = [];
+              if (result.tool === "bun audit") {
+                const production = result.findings.filter((f) => f.scope === "production").length;
+                if (result.findings.length) notes.push(`${production} in production dependencies`);
+              }
+              if (result.warnings.length) notes.push(`${result.warnings.length} warnings (unmaintained, unsound, or yanked)`);
+              if (!result.findings.length && !result.warnings.length) notes.push("No known vulnerabilities");
+              summary.push(
+                `| \`${cell(result.lockfile)}\` | ${result.tool} | ${SEVERITIES.map((s) => counts[s]).join(" | ")} | ${notes.join("; ")} |`,
+              );
+            }
+            if (lockfiles.length > MAX_LOCKFILES) {
+              summary.push("", `Audited the first ${MAX_LOCKFILES} of ${lockfiles.length} lockfiles.`);
+            }
+            summary.push(
+              "",
+              "Unrated advisories have no CVSS 3 score (RustSec often publishes none, or only a CVSS 4 vector), so review them by hand.",
+            );
+
+            for (const result of results.filter((r) => r.findings?.length || r.warnings?.length)) {
+              summary.push("", `### \`${cell(result.lockfile)}\``, "");
+              if (result.findings.length) {
+                const cargo = result.tool === "cargo audit";
+                summary.push(
+                  cargo
+                    ? "| Severity | Crate | Installed | Fixed in | Advisory |"
+                    : "| Severity | Package | Vulnerable | Fixed in | Used in | Advisory |",
+                  cargo ? "| --- | --- | --- | --- | --- |" : "| --- | --- | --- | --- | --- | --- |",
+                );
+                for (const f of result.findings.slice(0, MAX_ROWS)) {
+                  const advisory = f.url ? `[${cell(f.id)}](${f.url}) ${cell(f.title)}` : `${cell(f.id)} ${cell(f.title)}`;
+                  summary.push(
+                    cargo
+                      ? `| ${f.severity} | ${cell(f.name)} | ${cell(f.affected)} | ${cell(f.fixed)} | ${advisory} |`
+                      : `| ${f.severity} | ${cell(f.name)} | ${cell(f.affected)} | ${cell(f.fixed)} | ${f.scope} | ${advisory} |`,
+                  );
+                }
+                if (result.findings.length > MAX_ROWS) {
+                  summary.push("", `${result.findings.length - MAX_ROWS} more not shown.`);
+                }
+              }
+              if (result.warnings.length) {
+                summary.push("", `<details><summary>${result.warnings.length} warnings</summary>`, "");
+                for (const w of result.warnings) {
+                  const id = w.id ? ` ${w.id}` : "";
+                  const title = w.title ? `: ${cell(w.title)}` : "";
+                  summary.push(`- ${w.kind}: ${cell(w.name)} ${cell(w.version)}${id}${title}`);
+                }
+                summary.push("", "</details>");
+              }
+            }
+          }
+
+          const text = `${summary.join("\n")}\n`;
+          fs.appendFileSync(process.env.GITHUB_STEP_SUMMARY, text);
+          console.log(text);
+
+          let blocking = 0;
+          for (const result of results) {
+            if (result.error) {
+              console.log(`::warning title=Dependency audit::${command(`${result.lockfile}: ${result.error}`)}`);
+              continue;
+            }
+            if (!result.findings.length) continue;
+            const counts = countBy(result.findings);
+            const breakdown = SEVERITIES.filter((s) => counts[s]).map((s) => `${counts[s]} ${s}`).join(", ");
+            console.log(
+              `::warning title=Dependency audit::${command(`${result.lockfile}: ${result.findings.length} known vulnerabilities (${breakdown}), see the job summary`)}`,
+            );
+            if (failLevel in RANK && failLevel !== "unrated") {
+              blocking += result.findings.filter(
+                (f) => f.severity !== "unrated" && RANK[f.severity] >= RANK[failLevel],
+              ).length;
+            }
+          }
+
+          if (blocking) {
+            console.log(`::error title=Dependency audit::${command(`${blocking} advisories at ${failLevel} or above`)}`);
+            process.exitCode = 1;
+          }

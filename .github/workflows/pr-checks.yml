@@ -13,8 +13,14 @@
 # It also runs on push, schedule, and workflow_dispatch events, so a caller can
 # audit its default branch on a schedule.
 #
-# Status check contexts (from the caller's `checks` job): checks / pr-title
-# (required by branch protection), checks / dependency-audit (not required)
+# conformance runs conformance/check.sh (beside this workflow) on the caller's
+# checkout: what every repo of a kind must share, such as crawler routes built
+# from @omnidotdev/providers/seo and the shared SSRF guard, so a new or
+# forgotten repo cannot drift from the rest.
+#
+# Status check contexts (from the caller's `checks` job): checks / pr-title and
+# checks / conformance (required by branch protection), checks /
+# dependency-audit (not required)
 name: PR Checks ✅
 
 on:
@@ -429,3 +435,32 @@ jobs:
             console.log(`::error title=Dependency audit::${command(`${blocking} advisories at ${failLevel} or above`)}`);
             process.exitCode = 1;
           }
+
+  conformance:
+    # Same runner split as pr-title. Reads source files only: no install, well
+    # under a minute
+    runs-on: ${{ github.event.repository && !github.event.repository.private && 'ubuntu-latest' || 'omni-private' }}
+    # Pull requests only. Renovate PRs move dependencies, never the source the
+    # rules read
+    if: github.event.pull_request && github.event.pull_request.user.login != 'renovate[bot]'
+    # A newer push to the same PR supersedes a queued or running check
+    concurrency:
+      group: conformance-${{ github.repository }}-${{ github.event.pull_request.number || github.run_id }}
+      cancel-in-progress: true
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      # The rules live in this repo beside this workflow, so every repo runs the
+      # version of them that matches the workflow it calls (`@master`)
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          repository: omnidotdev/.github
+          ref: master
+          path: .omni-conformance
+          sparse-checkout: conformance
+          persist-credentials: false
+      - name: Check fleet conformance
+        run: bash .omni-conformance/conformance/check.sh .

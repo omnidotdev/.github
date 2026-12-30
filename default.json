@@ -85,6 +85,13 @@
       "automerge": true,
       "automergeType": "pr",
       "platformAutomerge": true
+    },
+    {
+      "description": "Keep the Changesets toolchain in lockstep, whatever the update type. Each major of `changesets/action` only runs with one major of `@changesets/cli`, so updating either alone stops every release in that repo. Never auto-merged: pull request CI does not run the release workflow, so it cannot catch a bad pairing.",
+      "matchPackageNames": ["changesets/action", "@changesets/**"],
+      "groupName": "changesets",
+      "groupSlug": "changesets",
+      "automerge": false
     }
   ],
   "lockFileMaintenance": {
